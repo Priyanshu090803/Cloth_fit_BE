@@ -79,13 +79,13 @@ async def generate_tryon_images(
         
         # 2. Prepare Payload
         prompt = _build_prompt(user_prompt)
-        model_name = "nano-banana" if model_type == "flash" else DEFAULT_MODEL
+        model_name = "nano-banana" if model_type in ["flash", "nano-banana"] else DEFAULT_MODEL
         
         payload = {
             "prompt": prompt,
             "type": IMAGE_TO_IMAGE_TYPE,
             "model": model_name,
-            "numImages": min(image_count, 4),
+            "numImages": 1,
             "imageUrls": [model_url, cloth_url],
             # "aspect_ratio": aspect_ratio, # API docs vary on this, omitting if not strict requirement
         }
@@ -98,6 +98,8 @@ async def generate_tryon_images(
         # 3. Call Generate API
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
             logger.info(f"Submitting task to {GENERATE_ENDPOINT}")
+            logger.info(f"Using Model: {model_name} (Requested type: {model_type})")
+            logger.debug(f"Full Payload: {payload}")
             
             response = await client.post(GENERATE_ENDPOINT, json=payload, headers=headers)
             
@@ -263,10 +265,14 @@ def _upload_to_cloudinary(image_bytes: bytes, tag: str) -> str:
 
 def _build_prompt(user_prompt: Optional[str]) -> str:
     prompt = (
-        "Generate a realistic virtual try-on image. "
-        "The first image shows a person (model). The second image shows clothing. "
-        "Create a photorealistic image where the person is wearing the clothing. "
-        "Preserve the exact clothing design and the model's features."
+        "Create a photorealistic virtual try-on image. "
+        "The first image is a human model and the second image is a clothing item. "
+        "Dress the model in the provided clothing with accurate fit and proportions. "
+        "Adapt naturally to the model’s body shape (slim, muscular, or regular) without distortion. "
+        "Preserve the exact garment color, logo, texture, and design details. "
+        "Ensure realistic fabric behavior including natural folds, creases, shadows, and lighting. "
+        "Maintain original face, pose, and background. "
+        "Output a clean studio-quality image with no extra objects or text."
     )
     if user_prompt:
         prompt += f" {user_prompt}"

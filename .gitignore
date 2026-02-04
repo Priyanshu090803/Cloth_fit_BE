@@ -5,7 +5,10 @@ build/
 dist/
 wheels/
 *.egg-info
-
+.env
 # Virtual environments
 .venv
-.env
+
+# Logs and temp files
+*.log
+cookies.txt

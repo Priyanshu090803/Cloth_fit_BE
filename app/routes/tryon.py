@@ -36,6 +36,7 @@ async def process_generation(
     resolution: str,
     aspect_ratio: str,
     image_count: int,
+    model_type: str,
     prompt: Optional[str],
     db_url: str,
 ) -> None:
@@ -72,6 +73,7 @@ async def process_generation(
                 aspect_ratio=aspect_ratio,
                 image_count=image_count,
                 user_prompt=prompt,
+                model_type=model_type,
             )
             
             # Upload generated images to Cloudinary
@@ -111,6 +113,7 @@ async def generate_tryon(
     aspect_ratio: str = Form(default="3:4", description="Output aspect ratio"),
     resolution: str = Form(default="1K", description="Output resolution"),
     image_count: int = Form(default=1, ge=1, le=4, description="Number of images"),
+    model_type: str = Form(default="nano-banana-pro", description="Model type (pro or nano-banana)"),
     prompt: Optional[str] = Form(default=None, description="Optional custom prompt"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -195,6 +198,7 @@ async def generate_tryon(
         resolution,
         aspect_ratio,
         image_count,
+        model_type,
         prompt,
         db_url,
     )
