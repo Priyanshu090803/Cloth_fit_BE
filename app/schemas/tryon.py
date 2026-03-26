@@ -60,3 +60,30 @@ class TryonHistoryResponse(BaseModel):
     """Schema for try-on history response."""
     jobs: list[TryonJobResponse]
     total: int
+
+
+class BatchResultItem(BaseModel):
+    """Individual result within a batch generation."""
+    index: int
+    url: Optional[str] = None
+    status: str = "pending"  # pending, completed, failed
+    error: Optional[str] = None
+
+
+class BatchTryonJobResponse(BaseModel):
+    """Schema for batch try-on job response."""
+    id: int
+    user_id: int
+    cloth_url: str
+    model_urls: list[str]
+    results: list[BatchResultItem]
+    total_models: int
+    completed_count: int
+    failed_count: int
+    resolution: str
+    aspect_ratio: str
+    status: JobStatus
+    error_message: Optional[str] = None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}

@@ -161,6 +161,74 @@ async def generate_tryon_images(
         raise NanoBananaError(f"System Error: {str(e)}", "INTERNAL_ERROR")
 
 
+async def generate_batch_tryon_images(
+    cloth_image_bytes: bytes,
+    model_images: list[bytes],
+    resolution: str = "1K",
+    aspect_ratio: str = "3:4",
+    user_prompt: Optional[str] = None,
+    model_type: str = "pro",
+    max_concurrent: int = 3,
+    max_retries: int = 2,
+) -> list[dict]:
+    """
+    Generate garment images for multiple body models with a single garment.
+
+    Processes each body through the 2-stage pipeline (fit → extract) concurrently,
+    limited by a semaphore to prevent API rate-limit errors.
+    Failed models are automatically retried up to max_retries times.
+    
+    NOTE: Retries cost extra credits only if the original call went through to 
+    Nano Banana. If it failed due to a network or timeout error before reaching 
+    the API, no credit is consumed for that failed attempt.
+
+    Returns a list of dicts: [{"index": int, "image_bytes": bytes|None, "error": str|None}]
+    """
+    semaphore = asyncio.Semaphore(max_concurrent)
+
+    async def _process_single(index: int, model_bytes: bytes) -> dict:
+        last_error = None
+        for attempt in range(1, max_retries + 2):  # +2 because range is exclusive and we count from 1
+            async with semaphore:
+                try:
+                    attempt_label = f"(attempt {attempt})" if attempt > 1 else ""
+                    logger.info(f"[Batch] Processing body {index + 1}/{len(model_images)} {attempt_label}")
+                    images = await generate_tryon_images(
+                        model_image_bytes=model_bytes,
+                        cloth_image_bytes=cloth_image_bytes,
+                        resolution=resolution,
+                        aspect_ratio=aspect_ratio,
+                        image_count=1,
+                        user_prompt=user_prompt,
+                        model_type=model_type,
+                    )
+                    logger.info(f"[Batch] Body {index + 1}/{len(model_images)} completed successfully {attempt_label}")
+                    return {"index": index, "image_bytes": images[0], "error": None}
+                except Exception as e:
+                    last_error = str(e)
+                    logger.warning(f"[Batch] Body {index + 1}/{len(model_images)} failed {attempt_label}: {e}")
+                    if attempt <= max_retries:
+                        logger.info(f"[Batch] Retrying body {index + 1} in 5 seconds...")
+                        await asyncio.sleep(5)
+
+        logger.error(f"[Batch] Body {index + 1}/{len(model_images)} failed after {max_retries + 1} attempts: {last_error}")
+        return {"index": index, "image_bytes": None, "error": last_error}
+
+    tasks = [
+        _process_single(i, model_bytes)
+        for i, model_bytes in enumerate(model_images)
+    ]
+
+    results = await asyncio.gather(*tasks)
+    # Sort by index to maintain order
+    results = sorted(results, key=lambda r: r["index"])
+
+    success_count = sum(1 for r in results if r["image_bytes"] is not None)
+    logger.info(f"[Batch] Completed: {success_count}/{len(model_images)} succeeded")
+
+    return results
+
+
 async def _poll_task(
     client: httpx.AsyncClient, 
     task_id: str, 
@@ -331,34 +399,43 @@ def _build_prompt(user_prompt: Optional[str], stage: str) -> str:
     if stage == "fit":
         prompt = (
             "INPUTS (VERY IMPORTANT): Image 1 is the GARMENT reference. Image 2 is the BODY reference. "
-            "TASK: Generate a realistic try-on by dressing the body (Image 2) with the garment (Image 1). "
-            "Fit/drape must match that specific body: correct sizing, tension, folds, wrinkles, and natural drape. "
-            "Keep the garment faithful to Image 1 (design, color, fabric texture, seams, logos/prints). "
-            "Do not change garment style or add accessories. "
-            "CRITICAL: Do NOT add any extra clothing items that are not in Image 1. "
-            "If Image 1 is a top/t-shirt/shirt, do NOT add pants, shorts, trousers, or any bottom wear. "
-            "If Image 1 is pants/shorts, do NOT add a top/shirt. "
-            "ONLY show the exact garment from Image 1 on the body — nothing else. "
-            "No text, no watermark."
+            "TASK: Generate a photorealistic try-on by dressing the body (Image 2) with the garment (Image 1). "
+            "STRICT RULES: "
+            "1) Fit/drape must match that specific body: correct sizing, tension, folds, wrinkles, and natural drape. "
+            "2) The garment must be EXACTLY as shown in Image 1 — same design, same color, same fabric texture, same seams, same neckline shape, same sleeve length. "
+            "3) Do NOT modify the garment in any way: no extra patches, no elbow patches, no undershirt layers, no added trim, no color changes, no pattern changes. "
+            "4) Do NOT add any extra clothing items. If Image 1 is a t-shirt, show ONLY the t-shirt on the body — no pants, no shorts, no accessories. "
+            "5) The garment should be a SINGLE LAYER — do not create layered looks, do not show any fabric underneath. "
+            "6) No text, no watermark, no logos that weren't in the original garment."
         )
-        prompt += " --no text --no watermark --no logo-change --no pattern-change --no extra-clothing --no pants --no shorts --no added-garments"
+        prompt += (
+            " --no text --no watermark --no logo-change --no pattern-change --no extra-clothing "
+            "--no pants --no shorts --no added-garments --no patches --no elbow-patches "
+            "--no undershirt --no layering --no color-change --no design-modification"
+        )
     else:
         # stage == "extract"
         prompt = (
-            "INPUTS: Image 1 is a fitted try-on image showing a garment on a body. "
-            "TASK: Output ONLY the SINGLE main garment (the upper-body garment such as the t-shirt, shirt, or top) "
-            "from Image 1, preserving the exact wrinkles, folds, drape, and silhouette. "
-            "Completely remove the body (ghost / invisible mannequin). "
-            "HARD CONSTRAINTS: final image must contain ONLY the single uploaded garment piece. "
-            "Remove ANY pants, shorts, trousers, skirts, or other bottom-wear — they are NOT part of the garment. "
-            "ABSOLUTELY NO human pixels: no head, no face, no hair, no skin, no arms, no hands, no legs, no feet, no neck, no torso, no silhouette. "
-            "No mannequin, no dummy, no hanger, no stand. No text, no watermark."
+            "INPUTS: Image 1 is a fitted try-on image showing a single garment on a body. "
+            "TASK: Extract ONLY the garment from Image 1. Output the garment EXACTLY as it appears — "
+            "preserve the exact wrinkles, folds, drape, silhouette, color, and fabric texture. "
+            "CRITICAL RULES: "
+            "1) Completely remove the human body — the result should look like an invisible/ghost mannequin photo. "
+            "2) Do NOT add anything new to the garment: no patches, no elbow patches, no extra layers, no undershirt, no trim, no new design elements. "
+            "3) Do NOT change the garment's color, pattern, or design in any way. "
+            "4) The garment must remain a SINGLE LAYER — do not show any fabric underneath it. "
+            "5) Where the body was removed, the background should show through cleanly — do NOT fill gaps with fabric or patches. "
+            "6) Remove ALL bottom-wear (pants, shorts, trousers) — they are not part of the garment. "
+            "7) No human pixels at all: no head, face, hair, skin, arms, hands, legs, feet, neck, torso. "
+            "8) No mannequin, no dummy, no hanger, no stand, no text, no watermark."
         )
         prompt += (
             " --no human --no person --no face --no head --no hair --no skin --no arms --no hands "
             "--no legs --no feet --no neck --no torso --no body --no silhouette "
             "--no mannequin --no dummy --no hanger --no stand --no text --no watermark "
-            "--no pants --no shorts --no trousers --no skirt --no bottom-wear"
+            "--no pants --no shorts --no trousers --no skirt --no bottom-wear "
+            "--no patches --no elbow-patches --no undershirt --no layering --no added-details "
+            "--no color-change --no design-modification --no extra-fabric"
         )
     if user_prompt:
         prompt += f" {user_prompt}"
