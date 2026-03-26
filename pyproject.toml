@@ -3,7 +3,7 @@ name = "clothfit-backend"
 version = "1.0.0"
 description = "AI-powered virtual try-on image generation service"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = [
     "fastapi[standard]>=0.128.0",
     "uvicorn[standard]>=0.40.0",

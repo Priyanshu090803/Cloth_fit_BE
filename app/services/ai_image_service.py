@@ -78,7 +78,8 @@ async def generate_tryon_images(
         cloth_url = _upload_to_cloudinary(cloth_image_bytes, "cloth")
         
         # 2. Prepare Payload
-        prompt = _build_prompt(user_prompt)
+        # Stage 1 prompt: prioritize accurate fit/drape on body.
+        prompt = _build_prompt(user_prompt, stage="fit")
         model_name = "nano-banana" if model_type in ["flash", "nano-banana"] else DEFAULT_MODEL
         
         payload = {
@@ -86,7 +87,9 @@ async def generate_tryon_images(
             "type": IMAGE_TO_IMAGE_TYPE,
             "model": model_name,
             "numImages": 1,
-            "imageUrls": [model_url, cloth_url],
+            # IMPORTANT: Provide URLs in a consistent order and describe that order in the prompt.
+            # We want: image 1 = garment reference, image 2 = body reference for fit/drape.
+            "imageUrls": [cloth_url, model_url],
             # "aspect_ratio": aspect_ratio, # API docs vary on this, omitting if not strict requirement
         }
         
@@ -135,7 +138,21 @@ async def generate_tryon_images(
             logger.info(f"Task started. ID: {task_id}")
             
             # 4. Poll for Completion
-            return await _poll_task(client, task_id, headers, start_time)
+            fitted_images = await _poll_task(client, task_id, headers, start_time)
+
+            # Stage 2: extract garment-only while preserving fitted drape.
+            extracted: list[bytes] = []
+            for img in fitted_images[:image_count]:
+                extracted.append(
+                    await _extract_garment_only_from_fitted(
+                        client=client,
+                        fitted_image_bytes=img,
+                        model_type=model_type,
+                        user_prompt=user_prompt,
+                        headers=headers,
+                    )
+                )
+            return extracted
 
     except NanoBananaError:
         raise
@@ -263,17 +280,86 @@ def _upload_to_cloudinary(image_bytes: bytes, tag: str) -> str:
     return result.get("secure_url", "")
 
 
-def _build_prompt(user_prompt: Optional[str]) -> str:
-    prompt = (
-        "Create a photorealistic virtual try-on image. "
-        "The first image is a human model and the second image is a clothing item. "
-        "Dress the model in the provided clothing with accurate fit and proportions. "
-        "Adapt naturally to the model’s body shape (slim, muscular, or regular) without distortion. "
-        "Preserve the exact garment color, logo, texture, and design details. "
-        "Ensure realistic fabric behavior including natural folds, creases, shadows, and lighting. "
-        "Maintain original face, pose, and background. "
-        "Output a clean studio-quality image with no extra objects or text."
-    )
+async def _extract_garment_only_from_fitted(
+    client: httpx.AsyncClient,
+    fitted_image_bytes: bytes,
+    model_type: str,
+    user_prompt: Optional[str],
+    headers: Dict[str, str],
+) -> bytes:
+    """
+    Second pass: given a fitted try-on image, output ONLY the garment, preserving
+    the same wrinkles/drape/silhouette.
+    """
+    fitted_url = _upload_to_cloudinary(fitted_image_bytes, "fitted")
+    prompt = _build_prompt(user_prompt, stage="extract")
+    model_name = "nano-banana" if model_type in ["flash", "nano-banana"] else DEFAULT_MODEL
+
+    payload = {
+        "prompt": prompt,
+        "type": IMAGE_TO_IMAGE_TYPE,
+        "model": model_name,
+        "numImages": 1,
+        "imageUrls": [fitted_url],
+    }
+
+    start_time = time.time()
+    response = await client.post(GENERATE_ENDPOINT, json=payload, headers=headers)
+    if response.status_code != 200:
+        logger.error(f"Extraction request failed: {response.text}")
+        raise NanoBananaError(f"API Request Failed: {response.status_code}", "API_ERROR")
+
+    result = response.json()
+    code = result.get("code")
+    msg = result.get("msg")
+    data = result.get("data")
+    if code not in [200, 0, None]:
+        raise NanoBananaError(f"API Error ({code}): {msg}", "API_ERROR")
+
+    task_id = _extract_task_id(data) or _extract_task_id(result)
+    if not task_id:
+        images = await _extract_images(client, data) or await _extract_images(client, result)
+        if images:
+            return images[0]
+        raise NanoBananaError("Failed to start extraction task", "TASK_CREATION_FAILED")
+
+    images = await _poll_task(client, task_id, headers, start_time)
+    return images[0]
+
+
+def _build_prompt(user_prompt: Optional[str], stage: str) -> str:
+    if stage == "fit":
+        prompt = (
+            "INPUTS (VERY IMPORTANT): Image 1 is the GARMENT reference. Image 2 is the BODY reference. "
+            "TASK: Generate a realistic try-on by dressing the body (Image 2) with the garment (Image 1). "
+            "Fit/drape must match that specific body: correct sizing, tension, folds, wrinkles, and natural drape. "
+            "Keep the garment faithful to Image 1 (design, color, fabric texture, seams, logos/prints). "
+            "Do not change garment style or add accessories. "
+            "CRITICAL: Do NOT add any extra clothing items that are not in Image 1. "
+            "If Image 1 is a top/t-shirt/shirt, do NOT add pants, shorts, trousers, or any bottom wear. "
+            "If Image 1 is pants/shorts, do NOT add a top/shirt. "
+            "ONLY show the exact garment from Image 1 on the body — nothing else. "
+            "No text, no watermark."
+        )
+        prompt += " --no text --no watermark --no logo-change --no pattern-change --no extra-clothing --no pants --no shorts --no added-garments"
+    else:
+        # stage == "extract"
+        prompt = (
+            "INPUTS: Image 1 is a fitted try-on image showing a garment on a body. "
+            "TASK: Output ONLY the SINGLE main garment (the upper-body garment such as the t-shirt, shirt, or top) "
+            "from Image 1, preserving the exact wrinkles, folds, drape, and silhouette. "
+            "Completely remove the body (ghost / invisible mannequin). "
+            "HARD CONSTRAINTS: final image must contain ONLY the single uploaded garment piece. "
+            "Remove ANY pants, shorts, trousers, skirts, or other bottom-wear — they are NOT part of the garment. "
+            "ABSOLUTELY NO human pixels: no head, no face, no hair, no skin, no arms, no hands, no legs, no feet, no neck, no torso, no silhouette. "
+            "No mannequin, no dummy, no hanger, no stand. No text, no watermark."
+        )
+        prompt += (
+            " --no human --no person --no face --no head --no hair --no skin --no arms --no hands "
+            "--no legs --no feet --no neck --no torso --no body --no silhouette "
+            "--no mannequin --no dummy --no hanger --no stand --no text --no watermark "
+            "--no pants --no shorts --no trousers --no skirt --no bottom-wear"
+        )
     if user_prompt:
         prompt += f" {user_prompt}"
     return prompt

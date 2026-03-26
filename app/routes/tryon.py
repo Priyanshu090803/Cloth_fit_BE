@@ -77,6 +77,7 @@ async def process_generation(
             )
             
             # Upload generated images to Cloudinary
+            
             result_urls: list[str] = []
             for i, img_bytes in enumerate(generated_images):
                 url = await upload_image(img_bytes, user_id, job_id, "result", index=i)
